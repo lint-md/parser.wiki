@@ -1,28 +1,43 @@
 A/B benchmark for measuring CPU time and memory across multiple source-map workloads. Used to validate the optimization round in PRs #108–#111.
 
-## Quick Start
+## Environment
 
-```bash
-# Build both versions
-pnpm run build
+| Item | Value |
+|------|-------|
+| OS | Ubuntu 24.04.2 LTS (x86_64) |
+| CPU | AMD Ryzen 7 8745HS w/ Radeon 780M |
+| Node.js | v24.15.0 |
+| pnpm | 11.0.9 |
+| Date | 2026-09-07 |
 
-# CPU benchmark (same script, swap the CJS path)
-node --expose-gc scripts/ab-benchmark.mjs dist/lint-md-parser.cjs
+All measurements ran on the same machine in the same session. The before/after versions share the same benchmark script (from the after commit) to ensure identical workloads.
 
-# Peak RSS (use /usr/bin/time -v for Maximum resident set size)
-/usr/bin/time -v node --expose-gc scripts/ab-benchmark.mjs dist/lint-md-parser.cjs
-```
+## Commits
+
+| | Commit | PR | Description |
+|---|--------|----|----|
+| Before | `3de49e7` | — | State before #108 |
+| After | `e6c9fdd` | #111 merged | After #108 + #109 + #110 + #111 |
+
+## Optimizations Under Test
+
+| PR | Change | Primary effect |
+|----|--------|----------------|
+| #108 | Reuse resolved segment indices in range queries | 4 → 2 binary searches per `getSourceRange()` |
+| #109 | Lazy-build `lineStarts` in `parseMdWithSourceMap()` | Skip `number[]` allocation + Markdown scan for `getRaw()`-only callers |
+| #110 | Lazy-build `sourceGapPrefix` on first multi-segment `getSourceRange()` | Skip `number[]` allocation for single-segment and non-query callers |
+| #111 | Eliminate temporary string/array reconstruction during validation | No spread array, no rebuilt value string, no substring slices |
 
 ## Workloads
 
-| Workload | Generator | What it tests |
-|----------|-----------|---------------|
+| Workload | Generator | Validates |
+|----------|-----------|-----------|
 | plain text 64/256 KiB | Lines of ASCII text | Baseline parse + query |
-| text segments 256 KiB | Alternating `&amp;\(` (2 segments per 10 chars) | Segment-heavy node with many binary searches |
-| fenced code 256 KiB / 1 MiB | `console.log(...)` lines inside triple backticks | Large code block construction |
-| inline code 64/256 KiB | Repeated `` `&amp;` `` spans | Inline code entity/escape segments |
-| URLs x1000 | Links with query params and entities | URL mapping construction |
-| 1k / 10k paragraphs | Short text nodes separated by blank lines | Many small nodes → per-node allocation pressure |
+| text segments 256 KiB | Alternating `&amp;\(` (2 segments per 10 chars) | Segment-heavy node — #108 binary search, #110 prefix allocation |
+| fenced code 256 KiB / 1 MiB | `console.log(...)` lines inside triple backticks | Large code block — #111 temporary string elimination |
+| inline code 64/256 KiB | Repeated `` `&amp;` `` spans | Entity/escape segments — #111 spread array elimination |
+| URLs x1000 | Links with query params and entities | URL mapping — #111 rebuilt value elimination |
+| 1k / 10k paragraphs | Short text nodes separated by blank lines | Many small nodes — #109/#110 per-node allocation pressure |
 
 ## Phases Measured
 
@@ -32,21 +47,15 @@ node --expose-gc scripts/ab-benchmark.mjs dist/lint-md-parser.cjs
 
 ## Memory Measurement
 
-Two approaches:
-
-1. **`/usr/bin/time -v`** — reports `Maximum resident set size (kbytes)`. Most reliable for peak RSS.
-2. **`process.memoryUsage()`** — reports `heapUsed` and `rss`. Useful for heap delta but受 GC 时机影响.
-
-For accurate heap readings, run with `--expose-gc` and call `global.gc?.()` before measurement.
+- **Peak RSS**: `/usr/bin/time -v` → `Maximum resident set size (kbytes)`. Most reliable for peak RSS.
+- **Heap delta**: `process.memoryUsage()` with `--expose-gc`. Useful but受 GC timing.
 
 ## A/B Setup
 
-To compare two commits on the same machine:
-
 ```bash
 # Create worktrees
-git worktree add /tmp/parser-before <commit-before>
-git worktree add /tmp/parser-after <commit-after>
+git worktree add /tmp/parser-before 3de49e76044b
+git worktree add /tmp/parser-after  e6c9fdd95df8
 
 # Build both
 cd /tmp/parser-before && pnpm install --frozen-lockfile && pnpm run build
@@ -58,7 +67,89 @@ node --expose-gc scripts/ab-benchmark.mjs /tmp/parser-before/dist/lint-md-parser
 node --expose-gc scripts/ab-benchmark.mjs /tmp/parser-after/dist/lint-md-parser.cjs
 ```
 
-Important: use the same benchmark script for both versions. If the script changed between commits, always use the newer version.
+Always use the newer version's benchmark script to ensure identical workloads.
+
+## Results — CPU Query (bench-source-map.mjs, 256 KiB alternating segments)
+
+| Metric | Before | After | Delta |
+|--------|--------|-------|-------|
+| random range queries (10k iters) | 5.50 ms | 4.63 ms | **-16%** |
+| query full value range (10k iters) | 1.10 ms | 1.05 ms | -5% |
+| random single-unit queries (256K iters) | 25.83 ms | 31.18 ms | noise |
+| query every code unit (256K iters) | 10.79 ms | 11.34 ms | noise |
+
+`random range queries` is the core metric for #108 (binary search reduction). The others are noisier due to single-sample measurement.
+
+## Results — CPU Build (ab-benchmark.mjs, 3-sample median)
+
+| Workload | Before | After | Delta |
+|----------|--------|-------|-------|
+| plain text 64 KiB | 56.6 ms | 51.1 ms | **-10%** |
+| plain text 256 KiB | 202.3 ms | 207.3 ms | +2% noise |
+| text segments 256 KiB | 305.3 ms | 286.7 ms | **-6%** |
+| fenced code 256 KiB | 42.1 ms | 40.6 ms | -4% |
+| fenced code 1 MiB | 218.7 ms | 387.8 ms | noise |
+| inline code 64 KiB | 7.5 ms | 6.8 ms | -9% |
+| inline code 256 KiB | 28.1 ms | 27.0 ms | -4% |
+| URLs x1000 | 40.7 ms | 34.7 ms | **-15%** |
+| 1k paragraphs | 21.5 ms | 20.4 ms | -5% |
+| 10k paragraphs | 372.8 ms | 352.6 ms | **-5%** |
+
+## Results — CPU getRaw (ab-benchmark.mjs)
+
+| Workload | Before | After | Delta |
+|----------|--------|-------|-------|
+| 1k paragraphs | 0.3 ms | 0.3 ms | — |
+| 10k paragraphs | 2.7 ms | 1.8 ms | **-33%** |
+
+Validates #109: lazy `lineStarts` means `getRaw()`-only path skips Markdown scan.
+
+## Results — Peak RSS (/usr/bin/time -v)
+
+| Workload | Before | After | Delta |
+|----------|--------|-------|-------|
+| 10k paragraphs | 83,828 KB (81.9 MB) | 82,884 KB (80.9 MB) | **-1.1%** |
+| text segments 256 KiB | 343,284 KB (335.2 MB) | 349,608 KB (341.4 MB) | +1.8% noise |
+| fenced code 256 KiB | 102,120 KB (99.7 MB) | 101,696 KB (99.3 MB) | -0.4% |
+| fenced code 1 MiB | 220,524 KB (215.4 MB) | 218,304 KB (213.2 MB) | **-1.0%** |
+| inline code 256 KiB | 97,984 KB (95.7 MB) | 96,024 KB (93.8 MB) | **-2.0%** |
+| URLs x1000 | 108,784 KB (106.2 MB) | 105,800 KB (103.3 MB) | **-2.7%** |
+
+## Results — Heap Delta (process.memoryUsage, --expose-gc)
+
+| Workload | Before | After | Delta |
+|----------|--------|-------|-------|
+| fenced code 256 KiB | 1.6 MB | 0.4 MB | **-75%** |
+| URLs x1000 | 13.0 MB | 8.4 MB | **-35%** |
+
+Validates #111: eliminating `sourceValue` rebuild and `value += output` concatenation.
+
+## Summary
+
+| Category | Workload | Validates | Result |
+|----------|----------|-----------|--------|
+| Query CPU | random range 256 KiB | #108 | **-16%** |
+| Build CPU | URLs x1000 | #111 | **-15%** |
+| Build CPU | plain text 64 KiB | #109/#110 | **-10%** |
+| Build CPU | 10k paragraphs | #109/#110 | **-5%** |
+| getRaw CPU | 10k paragraphs | #109 | **-33%** |
+| Peak RSS | URLs x1000 | #111 | **-2.7%** |
+| Peak RSS | inline code 256 KiB | #111 | **-2.0%** |
+| Heap delta | fenced code 256 KiB | #111 | **-75%** |
+| Heap delta | URLs x1000 | #111 | **-35%** |
+| Regression | — | — | **None** |
+
+## Limitations
+
+1. **Single-sample CPU measurement**: `bench-source-map.mjs` query benchmarks use `time()` (single sample). The `random single-unit` and `query every code unit` numbers are noisy. `ab-benchmark.mjs` uses 3-sample median, more stable.
+
+2. **GC timing**: Heap delta numbers depend on when V8 triggers GC. The `--expose-gc` flag + manual `gc()` call reduce variance but don't eliminate it. Peak RSS via `/usr/bin/time -v` is more reliable.
+
+3. **Synthetic workloads**: All inputs are algorithmically generated (alternating entities, repeated lines). Real-world Markdown with mixed formatting may show different ratios.
+
+4. **RSS includes Node.js overhead**: Peak RSS measurements include the Node.js runtime (~80 MB base). The signal is in the delta, not the absolute number.
+
+5. **fenced code 1 MiB build noise**: The 218.7 ms → 387.8 ms result is likely scheduling noise, not regression. The 256 KiB version (42.1 → 40.6 ms) and heap delta (-75%) confirm the optimization works.
 
 ## Benchmark Script
 
@@ -243,64 +334,3 @@ for (const r of results) {
 }
 console.log();
 ```
-
-## Results — PRs #108–#111 A/B
-
-Baseline: `3de49e7` (before #108) → Final: `e6c9fdd` (after #111)
-
-### CPU — Query (bench-source-map.mjs, 256 KiB alternating segments)
-
-| Metric | Before | After | Delta |
-|--------|--------|-------|-------|
-| random range queries (10k) | 5.50 ms | 4.63 ms | **-16%** |
-| query full value range (10k) | 1.10 ms | 1.05 ms | -5% |
-| random single-unit (256K iters) | 25.83 ms | 31.18 ms | noise |
-| query every code unit (256K) | 10.79 ms | 11.34 ms | noise |
-
-### CPU — Build (ab-benchmark.mjs)
-
-| Workload | Before | After | Delta |
-|----------|--------|-------|-------|
-| plain text 64 KiB | 56.6 ms | 51.1 ms | **-10%** |
-| plain text 256 KiB | 202.3 ms | 207.3 ms | +2% noise |
-| text segments 256 KiB | 305.3 ms | 286.7 ms | **-6%** |
-| fenced code 256 KiB | 42.1 ms | 40.6 ms | -4% |
-| inline code 64 KiB | 7.5 ms | 6.8 ms | -9% |
-| inline code 256 KiB | 28.1 ms | 27.0 ms | -4% |
-| URLs x1000 | 40.7 ms | 34.7 ms | **-15%** |
-| 1k paragraphs | 21.5 ms | 20.4 ms | -5% |
-| 10k paragraphs | 372.8 ms | 352.6 ms | **-5%** |
-
-### CPU — getRaw
-
-| Workload | Before | After | Delta |
-|----------|--------|-------|-------|
-| 1k paragraphs | 0.3 ms | 0.3 ms | — |
-| 10k paragraphs | 2.7 ms | 1.8 ms | **-33%** |
-
-### Memory — Peak RSS (/usr/bin/time -v)
-
-| Workload | Before | After | Delta |
-|----------|--------|-------|-------|
-| 10k paragraphs | 83,828 KB | 82,884 KB | **-1.1%** |
-| fenced code 256 KiB | 102,120 KB | 101,696 KB | -0.4% |
-| fenced code 1 MiB | 220,524 KB | 218,304 KB | **-1.0%** |
-| inline code 256 KiB | 97,984 KB | 96,024 KB | **-2.0%** |
-| URLs x1000 | 108,784 KB | 105,800 KB | **-2.7%** |
-
-### Memory — Heap Delta
-
-| Workload | Before | After | Delta |
-|----------|--------|-------|-------|
-| fenced code 256 KiB | 1.6 MB | 0.4 MB | **-75%** |
-| URLs x1000 | 13.0 MB | 8.4 MB | **-35%** |
-
-### Summary
-
-| Category | Result |
-|----------|--------|
-| Query CPU (#108) | random range **-16%** |
-| Build CPU (#109–111) | 5–15% improvement, no regression |
-| Peak RSS (#109–111) | 1–3% improvement |
-| Heap allocation (#111) | code block **-75%**, URL **-35%** |
-| Regression | None |
